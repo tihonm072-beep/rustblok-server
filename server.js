@@ -34,7 +34,7 @@ async function admin({ key, cmd, arg }) {
     drop(() => true); world.clear(); unsaved.clear(); await db(["SET", "world", "[]"]); dirty = false;
   }
   const names = [...wss.clients].filter(c => c.account && c.readyState === 1).map(c => c.account);
-  return { players: names, text: `Готово. Онлайн: ${names.length}, объектов в мире: ${world.size}, база: ${DB_URL ? "есть" : "нет"}, баны: ${bans.join(", ") || "нет"}` };
+  return { players: names, text: `Готово. Онлайн: ${names.length}, объектов в мире: ${world.size}, база: ${DB_URL ? "есть" : "нет"}, баны: ${bans.join(", ") || "нет"}\nПодозрительные: ${Object.entries(flags).map(([n, c]) => n + " (" + c + ")").join(", ") || "нет"}` };
 }
 const unsaved = new Map(); // name -> player data waiting to be written
 const sessionOf = u => crypto.createHash("sha256").update(u.hash + "session").digest("hex");
@@ -73,6 +73,34 @@ const world = new Map();
 const MAX_PLAYERS = SURVIVAL ? 20 : 8, MAX_HP = 100, RESPAWN_MS = 3000, PROTECT_MS = 3000;
 const players = new Map(); // socket -> player
 let nextId = 1;
+
+/* ---------- anti-cheat: the client can be modified, so the server checks what it sends ---------- */
+const flags = {}; // name -> how many times something impossible arrived
+const flag = (me, why) => { const n = me.name.replace("S~", ""); flags[n] = (flags[n] || 0) + 1; console.warn("cheat?", n, why); };
+// a bucket that refills: `rate` a second, `max` at once
+function spend(me, key, cost, rate, max) {
+  const now = Date.now(), b = me[key] || (me[key] = { left: max, at: now });
+  b.left = Math.min(max, b.left + (now - b.at) / 1000 * rate); b.at = now;
+  if (b.left < cost) return false;
+  b.left -= cost; return true;
+}
+function moved(me, x, y, z) {
+  const now = Date.now(), dt = (now - (me.at || now)) / 1000, far = Math.hypot(x - me.x, z - me.z);
+  // free jumps: just joined (the saved place is loaded), dead or just respawned (far below the floor)
+  if (now - me.joined > 15000 && y > -500 && me.y > -500 && far > 6 + 14 * dt) { me.doubt = now + 5000; flag(me, "speed " + far.toFixed(0) + " m"); }
+  me.at = now;
+}
+const place = v => { try { const o = typeof v === "string" ? JSON.parse(v) : v; return Number.isFinite(o.x) && Number.isFinite(o.z) ? o : null; } catch { return null; } };
+// may this player make or remove this thing? builds and boxes only nearby, and not hundreds at once
+function allowed(me, k, v) {
+  if (v !== null && String(JSON.stringify(v)).length > 6000) return false;
+  if (!/^[pc]:/.test(k) || k === "c:fixed") return true;
+  const old = world.get(k);
+  if (v !== null && old !== undefined) return true; // changes of existing things (furnaces run from anywhere)
+  if (v === null && !spend(me, "removals", 1, 4, 80)) return false;
+  const o = place(v === null ? old : v);
+  return !o || Math.hypot(o.x - me.x, o.z - me.z) < 80;
+}
 
 const web = http.createServer((req, res) => {
   if (SURVIVAL && req.url === "/admin") {
@@ -114,7 +142,7 @@ wss.on("connection", ws => {
       if (players.size >= MAX_PLAYERS) { send(ws, { t: "full" }); ws.close(); return; }
       const id = nextId++;
       const name = String(m.name || "").replace(/[<>]/g, "").trim().slice(0, 16) || "Игрок " + id;
-      players.set(ws, { id, name, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, c: 0, w: "", hp: MAX_HP, k: 0, d: 0, safe: Date.now() + PROTECT_MS });
+      players.set(ws, { id, joined: Date.now(), name, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, c: 0, w: "", hp: MAX_HP, k: 0, d: 0, safe: Date.now() + PROTECT_MS });
       send(ws, { t: "welcome", id });
       if (SURVIVAL) send(ws, { t: "world", w: Object.fromEntries(world) });
       return;
@@ -123,6 +151,11 @@ wss.on("connection", ws => {
 
     if (m.t === "w" && SURVIVAL && m.set && typeof m.set === "object") {
       for (const [k, v] of Object.entries(m.set)) {
+        if (!allowed(me, k, v)) { // refused: give the sender the true state back
+          flag(me, "world " + k); delete m.set[k];
+          send(ws, { t: "w", set: { [k]: world.has(k) ? world.get(k) : null } });
+          continue;
+        }
         if (v === null && /^[pcd]:/.test(k)) world.delete(k);
         else if (world.size < 20000 || world.has(k)) world.set(k, v);
       }
@@ -142,6 +175,7 @@ wss.on("connection", ws => {
     if (m.t === "x" && data.length < 1000) { all({ t: "x", id: me.id, d: m.d }, ws); return; }
 
     if (m.t === "s") { // own position, several times a second
+      moved(me, num(m.x), num(m.y), num(m.z));
       me.x = num(m.x); me.y = num(m.y); me.z = num(m.z);
       me.yaw = num(m.yaw); me.pitch = num(m.pitch);
       me.c = m.c ? 1 : 0; me.w = String(m.w || "").slice(0, 24);
@@ -153,6 +187,10 @@ wss.on("connection", ws => {
       const [other, target] = found;
       if (target === me || target.hp <= 0 || Date.now() < target.safe) return;
       const dmg = Math.max(0, Math.min(MAX_HP, num(m.dmg)));
+      if (Date.now() < (me.doubt || 0)) return;
+      if (Math.hypot(me.x - target.x, me.z - target.z) > 110) return flag(me, "hit from too far");
+      // at most 16 hits and about 220 damage a second
+      if (!spend(me, "hits", 1, 16, 20) || !spend(me, "harm", dmg, 220, 300)) return flag(me, "hits too fast");
       target.hp = Math.max(0, target.hp - dmg);
       send(other, { t: "hurt", by: me.id, dmg, hp: target.hp });
       send(ws, { t: "hitok", id: target.id, head: !!m.head, kill: target.hp === 0 });
@@ -166,7 +204,8 @@ wss.on("connection", ws => {
         }, RESPAWN_MS);
       }
     } else if (m.t === "heal" && me.hp > 0) {
-      me.hp = Math.min(MAX_HP, me.hp + Math.max(0, Math.min(40, num(m.hp))));
+      const up = Math.max(0, Math.min(40, num(m.hp)));
+      if (spend(me, "healing", up, 25, 160)) me.hp = Math.min(MAX_HP, me.hp + up);
     }
   });
   ws.on("close", () => {
@@ -180,7 +219,7 @@ wss.on("connection", ws => {
 // everyone's state, 15 times a second
 setInterval(() => {
   if (!players.size) return;
-  const p = [...players.values()].map(({ safe, said, ...rest }) => rest);
+  const p = [...players.values()].map(({ safe, said, at, joined, doubt, removals, hits, harm, healing, ...rest }) => rest);
   all({ t: "snap", p });
 }, 66);
 
