@@ -1,17 +1,59 @@
 "use strict";
 // RustBlok PvP server: keeps who is in the arena, their health and score, and passes movement and shots between players.
 const http = require("http");
+const crypto = require("crypto");
+// storage: Upstash Redis (free). Without its two variables everything lives in memory and is lost on sleep.
+const DB_URL = process.env.UPSTASH_REDIS_REST_URL, DB_KEY = process.env.UPSTASH_REDIS_REST_TOKEN, ram = new Map();
+async function db(cmd) {
+  if (!DB_URL) { if (cmd[0] === "SET") ram.set(cmd[1], cmd[2]); return ram.get(cmd[1]) ?? null; }
+  const r = await (await fetch(DB_URL, { method: "POST", headers: { authorization: "Bearer " + DB_KEY }, body: JSON.stringify(cmd) })).json();
+  if (r.error) throw new Error(r.error);
+  return r.result;
+}
+let dirty = false;
+const unsaved = new Map(); // name -> player data waiting to be written
+const sessionOf = u => crypto.createHash("sha256").update(u.hash + "session").digest("hex");
+async function login(ws, m) {
+  const name = String(m.name || "").trim().toLowerCase(), pass = String(m.pass || "");
+  const fail = err => send(ws, { t: "auth", err });
+  if (!/^[a-zа-яё0-9_]{3,14}$/.test(name)) return fail("Логин: 3–14 букв или цифр");
+  let user = JSON.parse(await db(["GET", "u:" + name]) || "null");
+  if (m.token) { if (!user || m.token !== sessionOf(user)) return fail("Войди заново"); }
+  else {
+    if (pass.length < 6) return fail("Пароль: от 6 символов");
+    const hashOf = salt => crypto.scryptSync(pass, salt, 32).toString("hex");
+    if (m.reg) {
+      const salt = crypto.randomBytes(16).toString("hex");
+      const made = { salt, hash: hashOf(salt) };
+      if (user) return fail("Такой логин уже занят");
+      await db(["SET", "u:" + name, JSON.stringify(made)]); user = made;
+    } else if (!user || hashOf(user.salt) !== user.hash) return fail("Неверный логин или пароль");
+  }
+  for (const other of wss.clients) if (other !== ws && other.account === name) other.close(4000);
+  ws.account = name;
+  const data = unsaved.get(name) || await db(["GET", "p:" + name]);
+  send(ws, { t: "auth", name, token: sessionOf(user), data: data ? JSON.parse(data) : null });
+}
+async function flush() {
+  for (const [name, data] of unsaved) { await db(["SET", "p:" + name, data]); if (unsaved.get(name) === data) unsaved.delete(name); }
+  if (dirty) { dirty = false; await db(["SET", "world", JSON.stringify([...world])]).catch(e => { dirty = true; throw e; }); }
+}
+const safeFlush = () => flush().catch(e => console.error("save failed:", e.message));
 const { WebSocketServer } = require("ws");
 
-const MAX_PLAYERS = 8, MAX_HP = 100, RESPAWN_MS = 3000, PROTECT_MS = 3000;
+// one file for both services: the survival one (…-1) takes 20 and keeps the world
+const SURVIVAL = /-1\./.test(process.env.RENDER_EXTERNAL_HOSTNAME || "") || !!process.env.SURVIVAL;
+const world = new Map();
+const MAX_PLAYERS = SURVIVAL ? 20 : 8, MAX_HP = 100, RESPAWN_MS = 3000, PROTECT_MS = 3000;
 const players = new Map(); // socket -> player
 let nextId = 1;
 
 const web = http.createServer((req, res) => {
-  res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+  res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" });
+  if (req.url === "/status") return res.end(JSON.stringify({ n: players.size, max: MAX_PLAYERS, db: !!DB_URL }));
   res.end(`RustBlok server: ${players.size}/${MAX_PLAYERS}`);
 });
-const wss = new WebSocketServer({ server: web, maxPayload: 2048 });
+const wss = new WebSocketServer({ server: web, maxPayload: 1 << 20 });
 
 const num = (v, limit = 100000) => Number.isFinite(v) && Math.abs(v) <= limit ? v : 0;
 const point = a => Array.isArray(a) ? [num(a[0]), num(a[1]), num(a[2])] : [0, 0, 0];
@@ -28,6 +70,13 @@ wss.on("connection", ws => {
     try { m = JSON.parse(data); } catch { return; }
     if (!m || typeof m !== "object") return;
     const me = players.get(ws);
+    if (SURVIVAL && m.t === "login") {
+      if ((ws.tries = (ws.tries || 0) + 1) > 6) return ws.close();
+      login(ws, m).catch(e => { console.error(e.message); send(ws, { t: "auth", err: "База данных недоступна" }); });
+      return;
+    }
+    if (SURVIVAL && !ws.account) return;
+    if (m.t === "save" && SURVIVAL && m.data) { unsaved.set(ws.account, JSON.stringify(m.data)); return; }
 
     if (m.t === "join" && !me) {
       if (players.size >= MAX_PLAYERS) { send(ws, { t: "full" }); ws.close(); return; }
@@ -35,9 +84,20 @@ wss.on("connection", ws => {
       const name = String(m.name || "").replace(/[<>]/g, "").trim().slice(0, 16) || "Игрок " + id;
       players.set(ws, { id, name, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, c: 0, w: "", hp: MAX_HP, k: 0, d: 0, safe: Date.now() + PROTECT_MS });
       send(ws, { t: "welcome", id });
+      if (SURVIVAL) send(ws, { t: "world", w: Object.fromEntries(world) });
       return;
     }
     if (!me) return;
+
+    if (m.t === "w" && SURVIVAL && m.set && typeof m.set === "object") {
+      for (const [k, v] of Object.entries(m.set)) {
+        if (v === null && /^[pcd]:/.test(k)) world.delete(k);
+        else if (world.size < 20000 || world.has(k)) world.set(k, v);
+      }
+      dirty = true;
+      all({ t: "w", set: m.set }, ws);
+      return;
+    }
 
     if (m.t === "s") { // own position, several times a second
       me.x = num(m.x); me.y = num(m.y); me.z = num(m.z);
@@ -70,6 +130,7 @@ wss.on("connection", ws => {
   ws.on("close", () => {
     const p = players.get(ws);
     players.delete(ws);
+    safeFlush();
     if (p) all({ t: "left", id: p.id });
   });
 });
@@ -90,5 +151,12 @@ setInterval(() => {
   }
 }, 30000);
 
+setInterval(safeFlush, 30000);
+process.on("SIGTERM", () => safeFlush().finally(() => process.exit(0)));
+
 const PORT = process.env.PORT || 10000;
-web.listen(PORT, "0.0.0.0", () => console.log("RustBlok server on port " + PORT));
+// the saved world is read before anyone is let in
+(SURVIVAL ? db(["GET", "world"]) : Promise.resolve(null))
+  .then(w => { for (const [k, v] of JSON.parse(w || "[]")) world.set(k, v); })
+  .catch(e => { console.error("world not loaded:", e.message); process.exit(1); })
+  .then(() => web.listen(PORT, "0.0.0.0", () => console.log("RustBlok server on port " + PORT)));
