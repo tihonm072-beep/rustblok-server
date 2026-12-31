@@ -10,7 +10,32 @@ async function db(cmd) {
   if (r.error) throw new Error(r.error);
   return r.result;
 }
-let dirty = false;
+let dirty = false, gen = 0, bans = []; // gen grows on a full wipe: older characters are no longer read
+const PAGE = `<meta charset=utf-8><meta name=viewport content="width=device-width"><title>RustBlok admin</title>
+<style>body{font:16px sans-serif;background:#15181a;color:#eee;padding:12px}input,button{font:inherit;padding:9px;margin:3px}button{cursor:pointer}</style>
+<h3>RustBlok: управление</h3><input id=k type=password placeholder="Пароль админа"><button onclick="go('info')">Обновить</button><pre id=o></pre><div id=l></div>
+<input id=a placeholder="Логин или сообщение"><br><button onclick="go('say')">Сообщение всем</button><button onclick="go('ban')">Бан</button><button onclick="go('unban')">Разбан</button><button onclick="go('reset')">Вайп игрока</button><br>
+<button onclick="ask('wipeworld')">Вайп мира</button><button onclick="ask('wipeall')">Полный вайп</button>
+<script>async function go(cmd,arg){const r=await(await fetch('/admin',{method:'POST',body:JSON.stringify({key:k.value,cmd,arg:arg??a.value})})).json();o.textContent=r.text;l.innerHTML='';for(const n of r.players||[]){const b=document.createElement('button');b.textContent='Кик '+n;b.onclick=()=>go('kick',n);l.append(b)}}
+function ask(c){if(confirm('Точно стереть?'))go(c)}</script>`;
+async function admin({ key, cmd, arg }) {
+  const secret = process.env.ADMIN_KEY || "";
+  if (secret.length < 8 || key !== secret) { await new Promise(r => setTimeout(r, 1500)); return { text: "Неверный пароль (ADMIN_KEY, от 8 символов)" }; }
+  const name = String(arg || "").trim().toLowerCase(), drop = test => { for (const c of wss.clients) if (test(c)) c.close(4001); };
+  if (cmd === "say") all({ t: "say", text: String(arg).slice(0, 120) });
+  if (cmd === "kick") drop(c => c.account === name);
+  if ((cmd === "ban" || cmd === "unban") && name) {
+    bans = bans.filter(n => n !== name); if (cmd === "ban") bans.push(name);
+    await db(["SET", "bans", JSON.stringify(bans)]); drop(c => bans.includes(c.account));
+  }
+  if (cmd === "reset" && name) { drop(c => c.account === name); unsaved.delete(name); await db(["SET", "p" + gen + ":" + name, ""]); }
+  if (cmd === "wipeworld" || cmd === "wipeall") {
+    if (cmd === "wipeall") { gen++; await db(["SET", "gen", String(gen)]); }
+    drop(() => true); world.clear(); unsaved.clear(); await db(["SET", "world", "[]"]); dirty = false;
+  }
+  const names = [...wss.clients].filter(c => c.account && c.readyState === 1).map(c => c.account);
+  return { players: names, text: `Готово. Онлайн: ${names.length}, объектов в мире: ${world.size}, база: ${DB_URL ? "есть" : "нет"}, баны: ${bans.join(", ") || "нет"}` };
+}
 const unsaved = new Map(); // name -> player data waiting to be written
 const sessionOf = u => crypto.createHash("sha256").update(u.hash + "session").digest("hex");
 async function login(ws, m) {
@@ -29,13 +54,14 @@ async function login(ws, m) {
       await db(["SET", "u:" + name, JSON.stringify(made)]); user = made;
     } else if (!user || hashOf(user.salt) !== user.hash) return fail("Неверный логин или пароль");
   }
+  if (bans.includes(name)) return fail("Этот аккаунт забанен");
   for (const other of wss.clients) if (other !== ws && other.account === name) other.close(4000);
   ws.account = name;
-  const data = unsaved.get(name) || await db(["GET", "p:" + name]);
+  const data = unsaved.get(name) || await db(["GET", "p" + gen + ":" + name]);
   send(ws, { t: "auth", name, token: sessionOf(user), data: data ? JSON.parse(data) : null });
 }
 async function flush() {
-  for (const [name, data] of unsaved) { await db(["SET", "p:" + name, data]); if (unsaved.get(name) === data) unsaved.delete(name); }
+  for (const [name, data] of unsaved) { await db(["SET", "p" + gen + ":" + name, data]); if (unsaved.get(name) === data) unsaved.delete(name); }
   if (dirty) { dirty = false; await db(["SET", "world", JSON.stringify([...world])]).catch(e => { dirty = true; throw e; }); }
 }
 const safeFlush = () => flush().catch(e => console.error("save failed:", e.message));
@@ -49,6 +75,12 @@ const players = new Map(); // socket -> player
 let nextId = 1;
 
 const web = http.createServer((req, res) => {
+  if (SURVIVAL && req.url === "/admin") {
+    if (req.method !== "POST") { res.writeHead(200, { "content-type": "text/html; charset=utf-8" }); return res.end(PAGE); }
+    let body = ""; req.on("data", d => { body += d; if (body.length > 2000) req.destroy(); });
+    req.on("end", () => Promise.resolve().then(() => admin(JSON.parse(body))).catch(e => ({ text: "Ошибка: " + e.message })).then(r => res.end(JSON.stringify(r))));
+    return;
+  }
   res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" });
   if (req.url === "/status") return res.end(JSON.stringify({ n: players.size, max: MAX_PLAYERS, db: !!DB_URL }));
   res.end(`RustBlok server: ${players.size}/${MAX_PLAYERS}`);
@@ -99,6 +131,16 @@ wss.on("connection", ws => {
       return;
     }
 
+    if (m.t === "chat") { // one message a second
+      const text = String(m.text || "").replace(/[<>\u0000-\u001f]/g, "").trim().slice(0, 120);
+      if (!text || Date.now() - (me.said || 0) < 1000) return;
+      me.said = Date.now();
+      all({ t: "chat", name: ws.account || "Игрок " + me.id, text });
+      return;
+    }
+    // small effects passed on as they are, so that new ones need no server change
+    if (m.t === "x" && data.length < 1000) { all({ t: "x", id: me.id, d: m.d }, ws); return; }
+
     if (m.t === "s") { // own position, several times a second
       me.x = num(m.x); me.y = num(m.y); me.z = num(m.z);
       me.yaw = num(m.yaw); me.pitch = num(m.pitch);
@@ -138,7 +180,7 @@ wss.on("connection", ws => {
 // everyone's state, 15 times a second
 setInterval(() => {
   if (!players.size) return;
-  const p = [...players.values()].map(({ safe, ...rest }) => rest);
+  const p = [...players.values()].map(({ safe, said, ...rest }) => rest);
   all({ t: "snap", p });
 }, 66);
 
@@ -156,7 +198,7 @@ process.on("SIGTERM", () => safeFlush().finally(() => process.exit(0)));
 
 const PORT = process.env.PORT || 10000;
 // the saved world is read before anyone is let in
-(SURVIVAL ? db(["GET", "world"]) : Promise.resolve(null))
-  .then(w => { for (const [k, v] of JSON.parse(w || "[]")) world.set(k, v); })
+(SURVIVAL ? Promise.all([db(["GET", "world"]), db(["GET", "gen"]), db(["GET", "bans"])]) : Promise.resolve([]))
+  .then(([w, g, b]) => { gen = +g || 0; bans = JSON.parse(b || "[]"); for (const [k, v] of JSON.parse(w || "[]")) world.set(k, v); })
   .catch(e => { console.error("world not loaded:", e.message); process.exit(1); })
   .then(() => web.listen(PORT, "0.0.0.0", () => console.log("RustBlok server on port " + PORT)));
