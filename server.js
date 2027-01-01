@@ -271,6 +271,14 @@ const MAX_PLAYERS = SURVIVAL ? 20 : 8, MAX_HP = 100, RESPAWN_MS = 3000, PROTECT_
 const players = new Map(); // socket -> player
 let nextId = 1;
 
+/* ---------- version gate: an old or modified game must not be able to join ----------
+   index.html sets window.RUSTBLOK_SURVIVAL / window.RUSTBLOK_SERVER to ".../?v=VERSION".
+   Bump VERSION here and in index.html together on every release - same value in both. */
+const VERSION = process.env.GAME_VERSION || "1.0.0";
+function clientVersion(req) {
+  try { return new URL(req.url, "http://x").searchParams.get("v") || ""; } catch { return ""; }
+}
+
 /* ---------- anti-cheat: the client can be modified, so the server checks what it sends ---------- */
 const flags = {}; // name -> how many times something impossible arrived
 const flag = (me, why) => {
@@ -313,7 +321,7 @@ const web = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" });
-  if (req.url === "/status") return res.end(JSON.stringify({ n: players.size, max: MAX_PLAYERS, db: !!DB_URL }));
+  if (req.url === "/status") return res.end(JSON.stringify({ n: players.size, max: MAX_PLAYERS, db: !!DB_URL, v: VERSION }));
   res.end(`RustBlok server: ${players.size}/${MAX_PLAYERS}`);
 });
 const wss = new WebSocketServer({ server: web, maxPayload: 1 << 20 });
@@ -324,7 +332,14 @@ const send = (ws, msg) => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)
 const all = (msg, except) => { for (const ws of players.keys()) if (ws !== except) send(ws, msg); };
 const find = id => [...players].find(([, p]) => p.id === id);
 
-wss.on("connection", ws => {
+wss.on("connection", (ws, req) => {
+  // старая или подделанная игра не пустится дальше этой проверки
+  const v = clientVersion(req);
+  if (v !== VERSION) {
+    send(ws, { t: "badversion", need: VERSION, got: v });
+    ws.close(4003, "old version");
+    return;
+  }
   ws.alive = true;
   ws.on("pong", sent => {
     ws.alive = true;
