@@ -145,6 +145,64 @@ function info() {
   return { ok: true, survival: SURVIVAL, players: players_, max: MAX_PLAYERS, uptime: Math.round((Date.now() - started) / 1000),
     memory: Math.round(process.memoryUsage().rss / 1048576), objects: world.size, db: !!DB_URL, bans, events };
 }
+/* ---------- sleepers and bodies (survival) ----------
+   Who leaves stays lying where he was, asleep: others may search him or kill him. The dead leave a body
+   with their things. Someone killed in his sleep comes back to life only when he himself returns. */
+const bodies = new Map(); // id (negative) -> body
+let nextBody = -1, bodiesDirty = false;
+const CORPSE_MS = +process.env.CORPSE_MS || 10 * 60 * 1000, PARTS = ["belt", "main", "wear"];
+const things = list => list.map(it => it && typeof it === "object" && typeof it.id === "string" ? it : null);
+const guardOf = g => Number.isFinite(g) ? Math.max(.1, Math.min(1, g)) : 1;
+const shown = ({ until, guard, owner, ...b }) => b;
+const bodyChanged = b => { bodiesDirty = true; all({ t: "body", b: shown(b) }); };
+const bodyGone = b => { bodies.delete(b.id); bodiesDirty = true; all({ t: "nobody", id: b.id }); };
+const addBody = b => { b.id = nextBody--; bodies.set(b.id, b); bodyChanged(b); };
+const readPlayer = async name => unsaved.get(name) || await db(["GET", "p" + gen + ":" + name]);
+// one thing at a time for each account: falling asleep, being killed and waking up must not overlap
+const chains = new Map();
+const serial = (name, job) => { const p = (chains.get(name) || Promise.resolve()).then(job).catch(e => console.error(name, e.message)); chains.set(name, p); return p; };
+const sleepingOf = name => [...bodies.values()].find(b => b.owner === name && !b.dead);
+async function fallAsleep(name, p) {
+  const raw = await readPlayer(name); if (!raw) return;
+  const data = JSON.parse(raw);
+  if (!data.inv || !data.player || data.player.dead || p.y < -500) return;
+  const at = p.x || p.z ? p : data.player, old = sleepingOf(name);
+  if (old) bodyGone(old);
+  const sizes = PARTS.map(k => (data.inv[k] || []).length);
+  addBody({ owner: name, name, x: num(at.x), y: num(at.y), z: num(at.z), a: num(at.yaw), dead: false,
+    hp: Math.max(1, Math.min(100, num(data.vitals && data.vitals.health) || 100)), guard: guardOf(data.guard), sizes,
+    slots: things(PARTS.flatMap(k => data.inv[k] || [])) });
+}
+// what is left on the body becomes his inventory again
+function giveBack(data, b) {
+  let from = 0;
+  PARTS.forEach((k, i) => { data.inv[k] = b.slots.slice(from, from += b.sizes[i]); });
+}
+async function wake(name) {
+  const b = sleepingOf(name); if (!b) return;
+  const raw = await readPlayer(name);
+  if (raw) {
+    const data = JSON.parse(raw);
+    giveBack(data, b);
+    Object.assign(data.player, { x: b.x, y: b.y, z: b.z, dead: false });
+    data.vitals.health = b.hp;
+    unsaved.set(name, JSON.stringify(data));
+  }
+  bodyGone(b);
+}
+function killSleeper(b) {
+  b.dead = true; b.hp = 0; b.until = Date.now() + CORPSE_MS; bodyChanged(b);
+  const name = b.owner;
+  serial(name, async () => {
+    const raw = await readPlayer(name); if (!raw) return;
+    const data = JSON.parse(raw);
+    for (const k of PARTS) data.inv[k] = (data.inv[k] || []).map(() => null);
+    data.player.dead = true; data.killed = true;
+    unsaved.set(name, JSON.stringify(data)); safeFlush();
+  });
+}
+setInterval(() => { for (const b of bodies.values()) if (b.dead && b.until < Date.now()) bodyGone(b); }, 2000);
+
 async function admin({ key, cmd, arg }, address) {
   const secret = process.env.ADMIN_KEY || "", now = Date.now();
   const tries = (wrong.get(address) || []).filter(t => now - t < 600000);
@@ -153,7 +211,7 @@ async function admin({ key, cmd, arg }, address) {
     wrong.set(address, [...tries, now]); await new Promise(r => setTimeout(r, 1500));
     return { auth: false, text: secret.length < 8 ? "На этом сервере не задана переменная ADMIN_KEY (от 8 символов)" : "Неверный пароль" };
   }
-  const name = String(arg || "").trim().toLowerCase(), drop = test => { for (const c of wss.clients) if (test(c)) c.close(4001); };
+  const name = String(arg || "").trim().toLowerCase(), drop = (test, forget) => { for (const c of wss.clients) if (test(c)) { if (forget) c.noSleep = true; c.close(4001); } };
   if (cmd === "say") { const text = String(arg || "").slice(0, 120); all({ t: "say", text }); remember("Админ", text); note("admin", "Админ: " + text); }
   if (cmd === "kick") { const found = find(+arg); if (found) { note("admin", "Кик: " + plainName(found[1].name)); found[0].close(4001); } }
   if (SURVIVAL && (cmd === "ban" || cmd === "unban") && name) {
@@ -161,11 +219,15 @@ async function admin({ key, cmd, arg }, address) {
     note("admin", (cmd === "ban" ? "Бан: " : "Разбан: ") + name);
     await db(["SET", "bans", JSON.stringify(bans)]); drop(c => bans.includes(c.account));
   }
-  if (SURVIVAL && cmd === "reset" && name) { note("admin", "Вайп игрока: " + name); drop(c => c.account === name); unsaved.delete(name); await db(["SET", "p" + gen + ":" + name, ""]); }
+  if (SURVIVAL && cmd === "reset" && name) { note("admin", "Вайп игрока: " + name); drop(c => c.account === name, true); for (const b of bodies.values()) if (b.owner === name) bodyGone(b); unsaved.delete(name); await db(["SET", "p" + gen + ":" + name, ""]); }
   if (SURVIVAL && (cmd === "wipeworld" || cmd === "wipeall")) {
     note("admin", cmd === "wipeall" ? "Полный вайп" : "Вайп мира");
     if (cmd === "wipeall") { gen++; await db(["SET", "gen", String(gen)]); }
-    drop(() => true); world.clear(); unsaved.clear(); await db(["SET", "world", "[]"]); dirty = false;
+    drop(() => true, true);
+    // a new world has no bodies: the sleepers keep what nobody has taken from them
+    if (cmd === "wipeworld") for (const b of [...bodies.values()]) if (!b.dead) await serial(b.owner, () => wake(b.owner));
+    await flush(); bodies.clear(); await db(["SET", "bodies", "[]"]); bodiesDirty = false;
+    world.clear(); unsaved.clear(); await db(["SET", "world", "[]"]); dirty = false;
   }
   return info();
 }
@@ -188,13 +250,15 @@ async function login(ws, m) {
     } else if (!user || hashOf(user.salt) !== user.hash) return fail("Неверный логин или пароль");
   }
   if (bans.includes(name)) return fail("Этот аккаунт забанен");
-  for (const other of wss.clients) if (other !== ws && other.account === name) other.close(4000);
+  for (const other of wss.clients) if (other !== ws && other.account === name) { other.noSleep = true; other.close(4000); }
   ws.account = name;
-  const data = unsaved.get(name) || await db(["GET", "p" + gen + ":" + name]);
+  await serial(name, () => wake(name)); // his sleeping body gets up
+  const data = await readPlayer(name);
   send(ws, { t: "auth", name, token: sessionOf(user), data: data ? JSON.parse(data) : null });
 }
 async function flush() {
   for (const [name, data] of unsaved) { await db(["SET", "p" + gen + ":" + name, data]); if (unsaved.get(name) === data) unsaved.delete(name); }
+  if (bodiesDirty) { bodiesDirty = false; await db(["SET", "bodies", JSON.stringify([...bodies.values()])]).catch(e => { bodiesDirty = true; throw e; }); }
   if (dirty) { dirty = false; await db(["SET", "world", JSON.stringify([...world])]).catch(e => { dirty = true; throw e; }); }
 }
 const safeFlush = () => flush().catch(e => console.error("save failed:", e.message));
@@ -291,6 +355,7 @@ wss.on("connection", ws => {
       note("join", "Зашёл: " + plainName(name));
       ws.ping(String(Date.now()));
       if (SURVIVAL) send(ws, { t: "world", w: Object.fromEntries(world) });
+      if (SURVIVAL) send(ws, { t: "bodies", list: [...bodies.values()].map(shown) });
       return;
     }
     if (!me) return;
@@ -307,6 +372,26 @@ wss.on("connection", ws => {
       }
       dirty = true;
       all({ t: "w", set: m.set }, ws);
+      return;
+    }
+
+    // what a killed player carried stays on his body
+    if (m.t === "corpse" && SURVIVAL && Array.isArray(m.slots) && m.slots.length <= 60) {
+      const slots = things(m.slots);
+      if (!slots.some(Boolean) || data.length > 30000 || bodies.size >= 200 || !spend(me, "dying", 1, .2, 3)) return;
+      if (Math.hypot(num(m.x) - me.x, num(m.z) - me.z) > 20) return;
+      const sizes = Array.isArray(m.sizes) && m.sizes.length === 3 && m.sizes.every(n => Number.isInteger(n) && n > 0) && m.sizes[0] + m.sizes[1] + m.sizes[2] === slots.length ? m.sizes : null;
+      if (!sizes) return;
+      addBody({ owner: ws.account, name: ws.account, x: num(m.x), y: num(m.y), z: num(m.z), a: num(m.a), dead: true, hp: 0, guard: 1, sizes, slots, until: Date.now() + CORPSE_MS });
+      return;
+    }
+    // someone has taken from (or put into) a body he is searching
+    if (m.t === "bodyset" && SURVIVAL) {
+      const b = bodies.get(m.id);
+      if (!b || me.hp <= 0 || !Array.isArray(m.slots) || m.slots.length !== b.slots.length || data.length > 30000) return;
+      if (Math.hypot(b.x - me.x, b.z - me.z) > 8) return;
+      b.slots = things(m.slots); b.guard = guardOf(m.guard);
+      if (b.dead && !b.slots.some(Boolean)) bodyGone(b); else bodyChanged(b);
       return;
     }
 
@@ -330,6 +415,17 @@ wss.on("connection", ws => {
     } else if (m.t === "shot" && me.hp > 0) {
       all({ t: "shot", id: me.id, a: point(m.a), b: point(m.b) }, ws);
     } else if (m.t === "hit" && me.hp > 0) {
+      const asleep = m.id < 0 ? bodies.get(m.id) : null;
+      if (asleep) { // a sleeping body
+        const dmg = Math.max(0, Math.min(MAX_HP, num(m.dmg)));
+        if (asleep.dead || Date.now() < (me.doubt || 0)) return;
+        if (Math.hypot(me.x - asleep.x, me.z - asleep.z) > 110) return flag(me, "hit from too far");
+        if (!spend(me, "hits", 1, 16, 20) || !spend(me, "harm", dmg, 220, 300)) return flag(me, "hits too fast");
+        asleep.hp = Math.max(0, asleep.hp - dmg * asleep.guard); bodiesDirty = true;
+        send(ws, { t: "hitok", id: asleep.id, head: !!m.head, kill: asleep.hp <= 0 });
+        if (asleep.hp <= 0) { me.k++; note("kill", plainName(me.name) + " убил спящего " + asleep.name); killSleeper(asleep); }
+        return;
+      }
       const found = find(m.id);
       if (!found) return;
       const [other, target] = found;
@@ -360,6 +456,7 @@ wss.on("connection", ws => {
   ws.on("close", () => {
     const p = players.get(ws);
     players.delete(ws);
+    if (p && SURVIVAL && ws.account && !ws.noSleep) serial(ws.account, () => fallAsleep(ws.account, p)).then(safeFlush);
     safeFlush();
     if (p) { all({ t: "left", id: p.id }); note("left", "Вышел: " + plainName(p.name)); }
   });
@@ -368,7 +465,7 @@ wss.on("connection", ws => {
 // everyone's state, 15 times a second
 setInterval(() => {
   if (!players.size) return;
-  const p = [...players.values()].map(({ safe, said, at, joined, doubt, removals, hits, harm, healing, ...rest }) => rest);
+  const p = [...players.values()].map(({ safe, said, at, joined, doubt, removals, hits, harm, healing, dying, ...rest }) => rest);
   all({ t: "snap", p });
 }, 66);
 
@@ -387,7 +484,7 @@ process.on("SIGTERM", () => safeFlush().finally(() => process.exit(0)));
 
 const PORT = process.env.PORT || 10000;
 // the saved world is read before anyone is let in
-(SURVIVAL ? Promise.all([db(["GET", "world"]), db(["GET", "gen"]), db(["GET", "bans"])]) : Promise.resolve([]))
-  .then(([w, g, b]) => { gen = +g || 0; bans = JSON.parse(b || "[]"); for (const [k, v] of JSON.parse(w || "[]")) world.set(k, v); })
+(SURVIVAL ? Promise.all([db(["GET", "world"]), db(["GET", "gen"]), db(["GET", "bans"]), db(["GET", "bodies"])]) : Promise.resolve([]))
+  .then(([w, g, b, lying]) => { for (const o of JSON.parse(lying || "[]")) { bodies.set(o.id, o); nextBody = Math.min(nextBody, o.id - 1); } gen = +g || 0; bans = JSON.parse(b || "[]"); for (const [k, v] of JSON.parse(w || "[]")) world.set(k, v); })
   .catch(e => { console.error("world not loaded:", e.message); process.exit(1); })
   .then(() => web.listen(PORT, "0.0.0.0", () => console.log("RustBlok server on port " + PORT)));
