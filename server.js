@@ -127,6 +127,17 @@ if(key){message("Подключаюсь…");refresh()}
 const events = [], started = Date.now();
 const note = (kind, text) => { events.push([Date.now(), kind, text]); if (events.length > 100) events.shift(); };
 const plainName = name => String(name).replace(/^S~/, "");
+// chat lives six minutes, here and in the game; whoever comes in is given what is still alive
+const CHAT_MS = 6 * 60 * 1000;
+let chat = [];
+const forget = () => {
+  const old = Date.now() - CHAT_MS;
+  chat = chat.filter(c => c.at > old);
+  for (let i = events.length - 1; i >= 0; i--) if (events[i][0] <= old && (events[i][1] === "chat" || events[i][2].startsWith("Админ: "))) events.splice(i, 1);
+};
+const remember = (name, text) => { chat.push({ name, text, at: Date.now() }); if (chat.length > 100) chat.shift(); };
+const history = () => { forget(); return { t: "history", list: chat.map(c => ({ name: c.name, text: c.text, age: Date.now() - c.at })) }; };
+setInterval(forget, 5000);
 const wrong = new Map(); // address -> failed passwords in the last 10 minutes
 function info() {
   const players_ = [...players].map(([ws, p]) => ({ id: p.id, name: plainName(p.name), account: ws.account || null, ping: p.ping ?? null, hp: Math.round(p.hp),
@@ -143,7 +154,7 @@ async function admin({ key, cmd, arg }, address) {
     return { auth: false, text: secret.length < 8 ? "На этом сервере не задана переменная ADMIN_KEY (от 8 символов)" : "Неверный пароль" };
   }
   const name = String(arg || "").trim().toLowerCase(), drop = test => { for (const c of wss.clients) if (test(c)) c.close(4001); };
-  if (cmd === "say") { const text = String(arg || "").slice(0, 120); all({ t: "say", text }); note("admin", "Админ: " + text); }
+  if (cmd === "say") { const text = String(arg || "").slice(0, 120); all({ t: "say", text }); remember("Админ", text); note("admin", "Админ: " + text); }
   if (cmd === "kick") { const found = find(+arg); if (found) { note("admin", "Кик: " + plainName(found[1].name)); found[0].close(4001); } }
   if (SURVIVAL && (cmd === "ban" || cmd === "unban") && name) {
     bans = bans.filter(n => n !== name); if (cmd === "ban") bans.push(name);
@@ -219,7 +230,7 @@ const place = v => { try { const o = typeof v === "string" ? JSON.parse(v) : v; 
 // may this player make or remove this thing? builds and boxes only nearby, and not hundreds at once
 function allowed(me, k, v) {
   if (v !== null && String(JSON.stringify(v)).length > 6000) return false;
-  if (!/^[pc]:/.test(k) || k === "c:fixed") return true;
+  if (!/^[pc]:/.test(k) || k.startsWith("c:fixed")) return true; // the monuments' own recyclers
   const old = world.get(k);
   if (v !== null && old !== undefined) return true; // changes of existing things (furnaces run from anywhere)
   if (v === null && !spend(me, "removals", 1, 4, 80)) return false;
@@ -276,6 +287,7 @@ wss.on("connection", ws => {
       const name = String(m.name || "").replace(/[<>]/g, "").trim().slice(0, 16) || "Игрок " + id;
       players.set(ws, { id, joined: Date.now(), name, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, c: 0, w: "", hp: MAX_HP, k: 0, d: 0, safe: Date.now() + PROTECT_MS });
       send(ws, { t: "welcome", id });
+      send(ws, history());
       note("join", "Зашёл: " + plainName(name));
       ws.ping(String(Date.now()));
       if (SURVIVAL) send(ws, { t: "world", w: Object.fromEntries(world) });
@@ -303,6 +315,7 @@ wss.on("connection", ws => {
       if (!text || Date.now() - (me.said || 0) < 1000) return;
       me.said = Date.now();
       all({ t: "chat", name: ws.account || "Игрок " + me.id, text });
+      remember(ws.account || "Игрок " + me.id, text);
       note("chat", (ws.account || "Игрок " + me.id) + ": " + text);
       return;
     }
@@ -313,7 +326,7 @@ wss.on("connection", ws => {
       moved(me, num(m.x), num(m.y), num(m.z));
       me.x = num(m.x); me.y = num(m.y); me.z = num(m.z);
       me.yaw = num(m.yaw); me.pitch = num(m.pitch);
-      me.c = m.c ? 1 : 0; me.w = String(m.w || "").slice(0, 24);
+      me.c = m.c ? 1 : 0; me.w = String(m.w || "").slice(0, 40);
     } else if (m.t === "shot" && me.hp > 0) {
       all({ t: "shot", id: me.id, a: point(m.a), b: point(m.b) }, ws);
     } else if (m.t === "hit" && me.hp > 0) {
