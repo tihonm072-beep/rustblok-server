@@ -279,7 +279,7 @@ let nextId = 1;
 /* ---------- version gate: an old or modified game must not be able to join ----------
    index.html sets window.RUSTBLOK_SURVIVAL / window.RUSTBLOK_SERVER to ".../?v=VERSION".
    Bump VERSION here and in index.html together on every release - same value in both. */
-const VERSION = process.env.GAME_VERSION || "1.0.2";
+const VERSION = process.env.GAME_VERSION || "1.0.3";
 function clientVersion(req) {
   try { return new URL(req.url, "http://x").searchParams.get("v") || ""; } catch { return ""; }
 }
@@ -384,7 +384,7 @@ wss.on("connection", (ws, req) => {
     if (m.t === "hold" && SURVIVAL) {
       letGo(ws);
       const k = m.k;
-      if (typeof k !== "string" || k.length > 60 || !/^(c|body):/.test(k)) return;
+      if (typeof k !== "string" || k.length > 60 || !/^(c|l|a|body):/.test(k)) return;
       if (players.has(holds.get(k))) return send(ws, { t: "held", k, ok: false });
       holds.set(k, ws);
       if (world.has(k)) send(ws, { t: "w", set: { [k]: world.get(k) } }); // the freshest contents first
@@ -403,7 +403,7 @@ wss.on("connection", (ws, req) => {
         }
         let value = v;
         const holder = holds.get(k);
-        if (holder && holder !== ws && v !== null && world.has(k)) { // someone else has it open: its contents are his to change
+        if (holder && holder !== ws && /^c:/.test(k) && v !== null && world.has(k)) { // someone else has it open: its contents are his to change
           try {
             const old = JSON.parse(world.get(k)), now = JSON.parse(v);
             if (JSON.stringify(now.slots) !== JSON.stringify(old.slots)) {
@@ -411,6 +411,10 @@ wss.on("connection", (ws, req) => {
               send(ws, { t: "w", set: { [k]: value } });
             }
           } catch { delete m.set[k]; continue; }
+        }
+        else if (holder && holder !== ws && /^[la]:/.test(k) && world.has(k) && JSON.stringify(v) !== JSON.stringify(world.get(k))) {
+          value = m.set[k] = world.get(k); // a world crate somebody is looting right now
+          send(ws, { t: "w", set: { [k]: value } });
         }
         if (value === null && /^[pcd]:/.test(k)) world.delete(k);
         else if (world.size < 20000 || world.has(k)) world.set(k, value);
