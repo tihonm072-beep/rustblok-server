@@ -269,12 +269,17 @@ const SURVIVAL = /-1\./.test(process.env.RENDER_EXTERNAL_HOSTNAME || "") || !!pr
 const world = new Map();
 const MAX_PLAYERS = SURVIVAL ? 20 : 8, MAX_HP = 100, RESPAWN_MS = 3000, PROTECT_MS = 3000;
 const players = new Map(); // socket -> player
+// a box, cupboard or body is looked into by one player at a time, otherwise two could take the same thing
+const holds = new Map(); // "c:uid" or "body:id" -> socket
+function letGo(ws) {
+  for (const [k, by] of holds) if (by === ws) { holds.delete(k); all({ t: "busy", k, on: false }, ws); }
+}
 let nextId = 1;
 
 /* ---------- version gate: an old or modified game must not be able to join ----------
    index.html sets window.RUSTBLOK_SURVIVAL / window.RUSTBLOK_SERVER to ".../?v=VERSION".
    Bump VERSION here and in index.html together on every release - same value in both. */
-const VERSION = process.env.GAME_VERSION || "1.0.0";
+const VERSION = process.env.GAME_VERSION || "1.0.2";
 function clientVersion(req) {
   try { return new URL(req.url, "http://x").searchParams.get("v") || ""; } catch { return ""; }
 }
@@ -369,21 +374,46 @@ wss.on("connection", (ws, req) => {
       send(ws, history());
       note("join", "Зашёл: " + plainName(name));
       ws.ping(String(Date.now()));
+      if (SURVIVAL) for (const k of holds.keys()) send(ws, { t: "busy", k, on: true });
       if (SURVIVAL) send(ws, { t: "world", w: Object.fromEntries(world) });
       if (SURVIVAL) send(ws, { t: "bodies", list: [...bodies.values()].map(shown) });
       return;
     }
     if (!me) return;
 
+    if (m.t === "hold" && SURVIVAL) {
+      letGo(ws);
+      const k = m.k;
+      if (typeof k !== "string" || k.length > 60 || !/^(c|body):/.test(k)) return;
+      if (players.has(holds.get(k))) return send(ws, { t: "held", k, ok: false });
+      holds.set(k, ws);
+      if (world.has(k)) send(ws, { t: "w", set: { [k]: world.get(k) } }); // the freshest contents first
+      send(ws, { t: "held", k, ok: true });
+      all({ t: "busy", k, on: true }, ws);
+      return;
+    }
+
     if (m.t === "w" && SURVIVAL && m.set && typeof m.set === "object") {
+      if (m.save) unsaved.set(ws.account, JSON.stringify(m.save)); // saved together with the box it changed
       for (const [k, v] of Object.entries(m.set)) {
         if (!allowed(me, k, v)) { // refused: give the sender the true state back
           flag(me, "world " + k); delete m.set[k];
           send(ws, { t: "w", set: { [k]: world.has(k) ? world.get(k) : null } });
           continue;
         }
-        if (v === null && /^[pcd]:/.test(k)) world.delete(k);
-        else if (world.size < 20000 || world.has(k)) world.set(k, v);
+        let value = v;
+        const holder = holds.get(k);
+        if (holder && holder !== ws && v !== null && world.has(k)) { // someone else has it open: its contents are his to change
+          try {
+            const old = JSON.parse(world.get(k)), now = JSON.parse(v);
+            if (JSON.stringify(now.slots) !== JSON.stringify(old.slots)) {
+              value = m.set[k] = JSON.stringify({ ...now, slots: old.slots });
+              send(ws, { t: "w", set: { [k]: value } });
+            }
+          } catch { delete m.set[k]; continue; }
+        }
+        if (value === null && /^[pcd]:/.test(k)) world.delete(k);
+        else if (world.size < 20000 || world.has(k)) world.set(k, value);
       }
       dirty = true;
       all({ t: "w", set: m.set }, ws);
@@ -405,6 +435,8 @@ wss.on("connection", (ws, req) => {
       const b = bodies.get(m.id);
       if (!b || me.hp <= 0 || !Array.isArray(m.slots) || m.slots.length !== b.slots.length || data.length > 30000) return;
       if (Math.hypot(b.x - me.x, b.z - me.z) > 8) return;
+      const searcher = holds.get("body:" + b.id);
+      if (searcher && searcher !== ws) return send(ws, { t: "body", b: shown(b) });
       b.slots = things(m.slots); b.guard = guardOf(m.guard);
       if (b.dead && !b.slots.some(Boolean)) bodyGone(b); else bodyChanged(b);
       return;
@@ -471,6 +503,7 @@ wss.on("connection", (ws, req) => {
   ws.on("close", () => {
     const p = players.get(ws);
     players.delete(ws);
+    letGo(ws);
     if (p && SURVIVAL && ws.account && !ws.noSleep) serial(ws.account, () => fallAsleep(ws.account, p)).then(safeFlush);
     safeFlush();
     if (p) { all({ t: "left", id: p.id }); note("left", "Вышел: " + plainName(p.name)); }
